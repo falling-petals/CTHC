@@ -1,76 +1,58 @@
 # Contrast-Tuned High-score Calibration (CTHC)
 
-Code for *Contrast-tuned high-score calibration for single-frame infrared small-target segmentation*, by Zhuangzhuang He and Jiahao Li. CTHC fine-tunes SCTransNet with local contrast perturbations, then uses the upper tail of each image's foreground scores to set a threshold.
+CTHC segments small targets in single infrared images. During fine-tuning, it varies the contrast around labeled targets. At test time, it uses the highest foreground scores in each image to choose that image's segmentation threshold.
 
-## Recompute the main tables
+## Run a checkpoint
 
-Run this from the repository root with Python. It uses the released per-image counts and requires no model or dataset downloads.
+From the repository root, install PyTorch for your device and the packages in `requirements.txt`. Use Python 3.10 or later. The checkpoint expects the SCTransNet revision below. [PyTorch install instructions](https://pytorch.org/get-started/locally/)
 
-~~~bash
-python summarize.py
-~~~
-
-| Paper comparison | Control IoU (%) | CTHC IoU (%) | Difference (pp) |
-| --- | ---: | ---: | ---: |
-| IRSTD-1k official, 201 images, calibrated 0.5 | 62.991 | 65.011 | +2.020 |
-| IRDST-real, 192 images, source mean-Dice cutoffs | 17.657 | 21.267 | +3.610 |
-| NUDT, 595 images, source mean-Dice cutoffs | 27.689 | 26.380 | −1.309 |
-| MassMIND, 320 images, source mean-Dice cutoffs | 1.283 | 1.468 | +0.185 |
-
-The first row compares the reproduced baseline with global Platt calibration against full CTHC. The other rows compare ordinary fine-tuning with a fixed threshold against full CTHC. Each IoU pools pixels within a seed before averaging the two seeds. The CSVs in [results](results) reproduce the point estimates in Tables 1–3, including detections and false-alarm pixels. Table 3 compares three rules on the **ordinary** weights on a separate, official 664-image NUDT roster.
-
-## Run a trained model
-
-Use Python 3.10 or later. Install PyTorch for your CPU or CUDA device, then install the remaining dependencies. The experiments used Python 3.10.22, PyTorch 2.11.0 with CUDA 12.8, NumPy 2.2.6, SciPy 1.15.3 and Pillow 12.3.0. The loader checks the model source files against the recorded SCTransNet revision. [PyTorch installation](https://pytorch.org/get-started/locally/) · [SCTransNet](https://github.com/xdFai/SCTransNet)
-
-~~~bash
-python -m pip install torch
+```bash
 python -m pip install -r requirements.txt
 git clone -c core.autocrlf=false https://github.com/xdFai/SCTransNet.git SCTransNet
 git -C SCTransNet checkout e0276283794e9a54db334c2105f6e70107312202
+```
+
+Put your infrared images in `images/` and run the following command.
+
+```bash
 python download_weights.py contrast_seed43.pt
-python inference.py --sctransnet SCTransNet --checkpoint weights/contrast_seed43.pt --paper-arm contrast --seed 43 --images images --output predictions --policy hsc
-~~~
+python inference.py --sctransnet SCTransNet --checkpoint weights/contrast_seed43.pt \
+  --paper-arm contrast --seed 43 --policy hsc --images images --output predictions
+```
 
-The last command reads local images and writes native-resolution binary PNGs. To compute metrics, pass the corresponding ground-truth directory and the paper roster. Use a separate output directory for each dataset, arm and seed.
+Each input gets a binary mask of the same size in `predictions/`. Inference runs on CPU by default. Add `--device cuda:0` to use a GPU. [All six checkpoints](https://github.com/falling-petals/CTHC/releases/tag/v1.0.0)
 
-~~~bash
-python inference.py --sctransnet SCTransNet --checkpoint weights/contrast_seed43.pt --paper-arm contrast --seed 43 --images IRSTD1k_Img --masks IRSTD1k_Label --mask-threshold 128 --ids rosters/IRSTD1k201.txt --working-point default --policy hsc --output runs/official43
-~~~
+## Test on IRSTD-1k
 
-Repeat with seed 44 and its matching file for the two-seed result. The external mean-Dice evaluations use the default CLI working point, `mean-dice`. The [inference guide](INFERENCE.md) covers ordinary weights, fixed and global thresholds, reusing saved scores and the output files. [Trained checkpoints](https://github.com/falling-petals/CTHC/releases/tag/v1.0.0)
+For the 201-image test set in Table 1, use the original grayscale masks and the paper's `default` working point.
 
-## Train and fit a new calibration
+```bash
+python inference.py --sctransnet SCTransNet --checkpoint weights/contrast_seed43.pt \
+  --paper-arm contrast --seed 43 --policy hsc --working-point default \
+  --images IRSTD-1k/IRSTD1k_Img --masks IRSTD-1k/IRSTD1k_Label --mask-threshold 128 \
+  --ids rosters/IRSTD1k201.txt --output runs/official43
+```
 
-The [training guide](TRAINING.md) gives the official dataset and trainval list, both baseline training commands and the matched ordinary and contrast arms. With the original initialization downloaded, a two-epoch run is:
+The output includes `counts.csv` for individual images and `summary.json` for the full set. Table 1 averages seeds 43 and 44. For the external datasets in Table 2, use `mean-dice` and the corresponding [image list](rosters). [Inference guide](INFERENCE.md)
 
-~~~bash
+## Fine-tune SCTransNet
+
+This example starts from the seed 43 baseline and runs two epochs of contrast fine-tuning. Use the official IRSTD-1k `trainval.txt`.
+
+```bash
 python download_weights.py baseline_seed43.pt
-python train.py finetune --trainval trainval.txt --data IRSTD-1k --sctransnet SCTransNet --seed 43 --init weights/baseline_seed43.pt --arm contrast --output runs/contrast43
-~~~
+python train.py finetune --trainval trainval.txt --data IRSTD-1k --sctransnet SCTransNet \
+  --seed 43 --init weights/baseline_seed43.pt --arm contrast --output runs/contrast43
+```
 
-To calibrate a newly trained checkpoint, save its clean source training probabilities, then fit the rules against the corresponding training masks. These commands use the original IRSTD-1k folder names. Pass the resulting JSON and matching weights together at inference.
+For the ordinary fine-tuning control, use `--arm plain` with the same starting checkpoint and a separate output directory. The [training guide](TRAINING.md) covers the data split and training from scratch. After a new run, [fit the thresholds](INFERENCE.md#run-locally-trained-weights) on its training-set predictions.
 
-~~~bash
-python train.py splits --trainval trainval.txt --output splits
-python inference.py --sctransnet SCTransNet --checkpoint runs/contrast43/terminal.pt --images IRSTD-1k/IRSTD1k_Img --ids splits/train.txt --policy fixed --threshold 0.5 --save-scores runs/train_scores --output runs/train_predictions
-python fit_calibration.py --scores runs/train_scores --masks IRSTD-1k/IRSTD1k_Label --ids splits/train.txt --checkpoint runs/contrast43/terminal.pt --output runs/contrast43/calibration.json
-python inference.py --sctransnet SCTransNet --checkpoint runs/contrast43/terminal.pt --calibration runs/contrast43/calibration.json --images images --policy hsc --output predictions_retrained
-~~~
+## Reproduce Tables 1–3
 
-## Dataset rosters
+```bash
+python summarize.py
+```
 
-Obtain the images from the providers and keep the filename stems, including leading zeros. Image and mask directories passed to inference each contain one file per ID. The [rosters](rosters) specify the images in the paper comparisons.
+This reads the [per-image counts](results) and prints the reported IoU, detections and false-alarm pixels. You can run it with Python alone. To evaluate MassMIND from the original archives, `prepare_massmind.py` extracts the 320 listed frames and converts class 3 to a binary mask.
 
-| Roster | Images and annotation preparation |
-| --- | --- |
-| IRSTD1k201 | Official IRSTD-1k test images. For the original grayscale label PNGs use `--mask-threshold 128`. [ISNet](https://github.com/RuiZhang97/ISNet) |
-| IRDST-real192 | Real test images and masks from IRDST. Decode grayscale labels as nonzero foreground and include the 192 listed frames. [IRDST authors](https://github.com/sun11999/RDIAN) |
-| NUDT595 / NUDT664 | The 595 IDs come from the authors' training list. The 664 IDs form the official test list of the same release. Use the NUDT-SIRST binary masks with nonzero foreground. [NUDT-SIRST](https://github.com/YeRen123455/Infrared-Small-Target-Detection) |
-| MassMIND320 | Original 640×512 images and class **3** from the semantic masks. The roster contains 160 positive and 160 empty frames. [MassMIND authors](https://github.com/uml-marine-robotics/MassMIND) |
-
-To prepare MassMIND from the official archives:
-
-~~~bash
-python prepare_massmind.py --images-zip Images.zip --masks-zip Segmentation_Masks.zip --output MassMIND320
-~~~
+Download the datasets from their project pages. [IRSTD-1k](https://github.com/RuiZhang97/ISNet) · [IRDST](https://github.com/sun11999/RDIAN) · [NUDT-SIRST](https://github.com/YeRen123455/Infrared-Small-Target-Detection) · [MassMIND](https://github.com/uml-marine-robotics/MassMIND)
